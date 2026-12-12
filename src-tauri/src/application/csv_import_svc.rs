@@ -561,7 +561,39 @@ impl CsvImportService {
             })?;
 
         let headers = build_header_index(&rows[header_idx]);
+        let prefer_mdy = detect_prefer_mdy(&rows, header_idx, &headers);
         let mut tx = pool.begin().await?;
+
+        // Preload existing invoice dates (YYYY-MM-DD) and active customers for O(1) lookup
+        let mut existing_sales: HashMap<String, String> = HashMap::new();
+        let existing_rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT invoice_number, COALESCE(substr(created_at, 1, 10), '') FROM sales"
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        for (inv, dt) in existing_rows {
+            existing_sales.insert(inv, dt);
+        }
+
+        let mut customers_by_phone: HashMap<String, String> = HashMap::new();
+        let mut customers_by_name: HashMap<String, String> = HashMap::new();
+        let cust_rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
+            "SELECT id, name, phone FROM customers WHERE is_deleted = 0"
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        for (cid, cname, cphone) in cust_rows {
+            let clean_n = cname.trim().to_lowercase();
+            if !clean_n.is_empty() {
+                customers_by_name.entry(clean_n).or_insert_with(|| cid.clone());
+            }
+            if let Some(p) = cphone {
+                let clean_p = p.trim().to_string();
+                if !clean_p.is_empty() {
+                    customers_by_phone.entry(clean_p).or_insert(cid);
+                }
+            }
+        }
 
         let mut imported = 0usize;
         let mut skipped = 0usize;
@@ -617,7 +649,7 @@ impl CsvImportService {
 
             let (parsed_date, date_extracted_time) = match bill_date_str
                 .as_deref()
-                .and_then(parse_csv_date_and_time)
+                .and_then(|s| parse_csv_date_and_time_with_order(s, prefer_mdy))
             {
                 Some(pair) => pair,
                 None => {
@@ -784,24 +816,23 @@ impl CsvImportService {
                 }
             });
 
-            // Look up existing customer if phone or name is provided
+            // Look up existing customer from preloaded maps
             let mut customer_id: Option<String> = None;
             if let Some(ref phone) = customer_phone {
-                customer_id = sqlx::query_scalar("SELECT id FROM customers WHERE phone = ? AND is_deleted = 0")
-                    .bind(phone)
-                    .fetch_optional(&mut *tx)
-                    .await
-                    .ok()
-                    .flatten();
+                customer_id = customers_by_phone.get(phone).cloned();
             }
             if customer_id.is_none() && customer_name != "Walk-in Customer" {
-                customer_id = sqlx::query_scalar("SELECT id FROM customers WHERE lower(name) = lower(?) AND is_deleted = 0")
-                    .bind(&customer_name)
-                    .fetch_optional(&mut *tx)
-                    .await
-                    .ok()
-                    .flatten();
+                customer_id = customers_by_name.get(&customer_name.trim().to_lowercase()).cloned();
             }
+
+            // Disambiguate invoice numbers across different years/dates (e.g. yearly counter resets)
+            let date_ymd = parsed_date.format("%Y-%m-%d").to_string();
+            let final_bill_number = resolve_unique_bill_number(
+                &bill_number,
+                &date_ymd,
+                &parsed_date,
+                &existing_sales,
+            );
 
             let new_sale_id = Uuid::new_v4().to_string();
 
@@ -829,7 +860,7 @@ impl CsvImportService {
                 "#,
             )
             .bind(&new_sale_id)
-            .bind(&bill_number)
+            .bind(&final_bill_number)
             .bind(&customer_id)
             .bind(&customer_name)
             .bind(&customer_phone)
@@ -849,21 +880,29 @@ impl CsvImportService {
             match res {
                 Ok(_) => {
                     imported += 1;
-                    let audit_id = Uuid::new_v4().to_string();
-                    let _ = sqlx::query(
-                        "INSERT INTO audit_logs (id, event_type, entity_type, entity_id, description) VALUES (?, 'IMPORT', 'sales', ?, ?)",
-                    )
-                    .bind(audit_id)
-                    .bind(&new_sale_id)
-                    .bind(format!("Imported bill: {}", bill_number))
-                    .execute(&mut *tx)
-                    .await;
+                    existing_sales.insert(final_bill_number, date_ymd);
                 }
                 Err(e) => {
                     skipped += 1;
                     errors.push(format!("Row {}: Failed to import bill '{}': {}", row_num, bill_number, e));
                 }
             }
+        }
+
+        if imported > 0 {
+            let audit_id = Uuid::new_v4().to_string();
+            let _ = sqlx::query(
+                "INSERT INTO audit_logs (id, event_type, entity_type, entity_id, description) VALUES (?, 'IMPORT', 'sales', ?, ?)",
+            )
+            .bind(&audit_id)
+            .bind(source_file.unwrap_or("csv_import"))
+            .bind(format!(
+                "Imported {} bills from {}",
+                imported,
+                source_file.unwrap_or("CSV/Excel")
+            ))
+            .execute(&mut *tx)
+            .await;
         }
 
         tx.commit().await?;
@@ -1090,48 +1129,167 @@ pub fn is_bill_header_row(row: &[String]) -> bool {
     has_id && has_date && has_amount
 }
 
+fn detect_prefer_mdy(
+    rows: &[Vec<String>],
+    header_idx: usize,
+    headers: &HashMap<String, usize>,
+) -> bool {
+    let mut saw_mdy = false;
+    let mut saw_dmy = false;
+
+    for row in rows.iter().skip(header_idx + 1) {
+        if let Some(raw_date) = get_value(
+            row,
+            headers,
+            &["Date", "Bill Date", "Sale Date", "Invoice Date", "Created At"],
+        ) {
+            let trimmed = raw_date.trim();
+            let date_part = trimmed.split(['T', ' ']).next().unwrap_or(trimmed);
+            let parts: Vec<&str> = date_part.split(&['/', '-', '.'][..]).collect();
+            if parts.len() == 3 {
+                if let (Ok(p1), Ok(p2)) = (parts[0].parse::<u32>(), parts[1].parse::<u32>()) {
+                    if p1 <= 12 && p2 > 12 {
+                        saw_mdy = true;
+                    } else if p1 > 12 && p2 <= 12 {
+                        saw_dmy = true;
+                    }
+                }
+            }
+        }
+    }
+
+    if saw_mdy && !saw_dmy {
+        return true;
+    }
+    if saw_dmy && !saw_mdy {
+        return false;
+    }
+
+    // Legacy "Serieswise Sales Report" / "Bill Date + Bill Number" defaults to MM/DD/YYYY
+    let has_legacy_title = rows.iter().take(header_idx).any(|r| {
+        r.iter()
+            .any(|c| c.to_lowercase().contains("serieswise") || c.to_lowercase().contains("sales report"))
+    });
+    let has_legacy_headers = headers.contains_key("billdate") && headers.contains_key("billnumber");
+    has_legacy_title || has_legacy_headers
+}
+
+fn resolve_unique_bill_number(
+    bill_number: &str,
+    date_ymd: &str,
+    parsed_date: &NaiveDate,
+    existing_sales: &HashMap<String, String>,
+) -> String {
+    match existing_sales.get(bill_number) {
+        None => bill_number.to_string(),
+        Some(existing_date) if existing_date == date_ymd => bill_number.to_string(),
+        Some(_) => {
+            let year_candidate = format!("{}-{}", bill_number, parsed_date.format("%Y"));
+            match existing_sales.get(&year_candidate) {
+                None => year_candidate,
+                Some(d) if d == date_ymd => year_candidate,
+                Some(_) => {
+                    let full_candidate = format!("{}-{}", bill_number, parsed_date.format("%Y%m%d"));
+                    match existing_sales.get(&full_candidate) {
+                        None => full_candidate,
+                        Some(d) if d == date_ymd => full_candidate,
+                        Some(_) => {
+                            let mut seq = 2usize;
+                            loop {
+                                let seq_candidate = format!("{}-{}", full_candidate, seq);
+                                match existing_sales.get(&seq_candidate) {
+                                    None => break seq_candidate,
+                                    Some(d) if d == date_ymd => break seq_candidate,
+                                    Some(_) => seq += 1,
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub fn parse_csv_date(raw: &str) -> Option<NaiveDate> {
+    parse_csv_date_with_order(raw, false)
+}
+
+pub fn parse_csv_date_with_order(raw: &str, prefer_mdy: bool) -> Option<NaiveDate> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
 
     // Try full datetime formats first (e.g. ISO 8601 or timestamps)
-    let dt_formats = [
-        "%Y-%m-%d %H:%M:%S",
-        "%Y-%m-%dT%H:%M:%S",
-        "%Y-%m-%dT%H:%M:%S%.f",
-        "%Y-%m-%d %H:%M",
-        "%d/%m/%Y %H:%M:%S",
-        "%d/%m/%Y %I:%M %p",
-        "%m/%d/%Y %H:%M:%S",
-        "%m/%d/%Y %I:%M %p",
-    ];
+    let dt_formats: &[&str] = if prefer_mdy {
+        &[
+            "%Y-%m-%d %H:%M:%S",
+            "%Y-%m-%dT%H:%M:%S",
+            "%Y-%m-%dT%H:%M:%S%.f",
+            "%Y-%m-%d %H:%M",
+            "%m/%d/%Y %H:%M:%S",
+            "%m/%d/%Y %I:%M %p",
+            "%d/%m/%Y %H:%M:%S",
+            "%d/%m/%Y %I:%M %p",
+        ]
+    } else {
+        &[
+            "%Y-%m-%d %H:%M:%S",
+            "%Y-%m-%dT%H:%M:%S",
+            "%Y-%m-%dT%H:%M:%S%.f",
+            "%Y-%m-%d %H:%M",
+            "%d/%m/%Y %H:%M:%S",
+            "%d/%m/%Y %I:%M %p",
+            "%m/%d/%Y %H:%M:%S",
+            "%m/%d/%Y %I:%M %p",
+        ]
+    };
     for fmt in dt_formats {
         if let Ok(dt) = NaiveDateTime::parse_from_str(trimmed, fmt) {
             return Some(dt.date());
         }
     }
 
-    // Common date patterns (prioritizing DD/MM/YYYY)
-    let formats = [
-        "%d/%m/%Y",
-        "%m/%d/%Y",
-        "%Y-%m-%d",
-        "%d-%m-%Y",
-        "%m-%d-%Y",
-        "%Y/%m/%d",
-        "%d.%m.%Y",
-        "%b %d, %Y",
-        "%b %d %Y",
-        "%d %b, %Y",
-        "%d %b %Y",
-        "%d-%b-%Y",
-        "%B %d, %Y",
-        "%B %d %Y",
-        "%d %B, %Y",
-        "%d %B %Y",
-    ];
+    let formats: &[&str] = if prefer_mdy {
+        &[
+            "%m/%d/%Y",
+            "%d/%m/%Y",
+            "%Y-%m-%d",
+            "%m-%d-%Y",
+            "%d-%m-%Y",
+            "%Y/%m/%d",
+            "%d.%m.%Y",
+            "%b %d, %Y",
+            "%b %d %Y",
+            "%d %b, %Y",
+            "%d %b %Y",
+            "%d-%b-%Y",
+            "%B %d, %Y",
+            "%B %d %Y",
+            "%d %B, %Y",
+            "%d %B %Y",
+        ]
+    } else {
+        &[
+            "%d/%m/%Y",
+            "%m/%d/%Y",
+            "%Y-%m-%d",
+            "%d-%m-%Y",
+            "%m-%d-%Y",
+            "%Y/%m/%d",
+            "%d.%m.%Y",
+            "%b %d, %Y",
+            "%b %d %Y",
+            "%d %b, %Y",
+            "%d %b %Y",
+            "%d-%b-%Y",
+            "%B %d, %Y",
+            "%B %d %Y",
+            "%d %B, %Y",
+            "%d %B %Y",
+        ]
+    };
 
     for fmt in formats {
         if let Ok(d) = NaiveDate::parse_from_str(trimmed, fmt) {
@@ -1142,7 +1300,7 @@ pub fn parse_csv_date(raw: &str) -> Option<NaiveDate> {
     // If it has a date-like token separated by space or 'T'
     if let Some(token) = trimmed.split(['T', ' ']).next() {
         if token != trimmed {
-            if let Some(d) = parse_csv_date(token) {
+            if let Some(d) = parse_csv_date_with_order(token, prefer_mdy) {
                 return Some(d);
             }
         }
@@ -1157,13 +1315,20 @@ pub fn parse_csv_date(raw: &str) -> Option<NaiveDate> {
             parts[2].parse::<i32>(),
         ) {
             let year = if p3 < 100 { 2000 + p3 } else { p3 };
-            // Check day/month/year first (DD/MM/YYYY)
-            if let Some(d) = NaiveDate::from_ymd_opt(year, p2, p1) {
-                return Some(d);
-            }
-            // Check month/day/year (MM/DD/YYYY)
-            if let Some(d) = NaiveDate::from_ymd_opt(year, p1, p2) {
-                return Some(d);
+            if prefer_mdy {
+                if let Some(d) = NaiveDate::from_ymd_opt(year, p1, p2) {
+                    return Some(d);
+                }
+                if let Some(d) = NaiveDate::from_ymd_opt(year, p2, p1) {
+                    return Some(d);
+                }
+            } else {
+                if let Some(d) = NaiveDate::from_ymd_opt(year, p2, p1) {
+                    return Some(d);
+                }
+                if let Some(d) = NaiveDate::from_ymd_opt(year, p1, p2) {
+                    return Some(d);
+                }
             }
         }
     }
@@ -1172,28 +1337,48 @@ pub fn parse_csv_date(raw: &str) -> Option<NaiveDate> {
 }
 
 pub fn parse_csv_date_and_time(raw: &str) -> Option<(NaiveDate, Option<NaiveTime>)> {
+    parse_csv_date_and_time_with_order(raw, false)
+}
+
+pub fn parse_csv_date_and_time_with_order(
+    raw: &str,
+    prefer_mdy: bool,
+) -> Option<(NaiveDate, Option<NaiveTime>)> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
 
-    let dt_formats = [
-        "%Y-%m-%d %H:%M:%S",
-        "%Y-%m-%dT%H:%M:%S",
-        "%Y-%m-%dT%H:%M:%S%.f",
-        "%Y-%m-%d %H:%M",
-        "%d/%m/%Y %H:%M:%S",
-        "%d/%m/%Y %I:%M %p",
-        "%m/%d/%Y %H:%M:%S",
-        "%m/%d/%Y %I:%M %p",
-    ];
+    let dt_formats: &[&str] = if prefer_mdy {
+        &[
+            "%Y-%m-%d %H:%M:%S",
+            "%Y-%m-%dT%H:%M:%S",
+            "%Y-%m-%dT%H:%M:%S%.f",
+            "%Y-%m-%d %H:%M",
+            "%m/%d/%Y %H:%M:%S",
+            "%m/%d/%Y %I:%M %p",
+            "%d/%m/%Y %H:%M:%S",
+            "%d/%m/%Y %I:%M %p",
+        ]
+    } else {
+        &[
+            "%Y-%m-%d %H:%M:%S",
+            "%Y-%m-%dT%H:%M:%S",
+            "%Y-%m-%dT%H:%M:%S%.f",
+            "%Y-%m-%d %H:%M",
+            "%d/%m/%Y %H:%M:%S",
+            "%d/%m/%Y %I:%M %p",
+            "%m/%d/%Y %H:%M:%S",
+            "%m/%d/%Y %I:%M %p",
+        ]
+    };
     for fmt in dt_formats {
         if let Ok(dt) = NaiveDateTime::parse_from_str(trimmed, fmt) {
             return Some((dt.date(), Some(dt.time())));
         }
     }
 
-    parse_csv_date(trimmed).map(|d| (d, None))
+    parse_csv_date_with_order(trimmed, prefer_mdy).map(|d| (d, None))
 }
 
 pub fn parse_csv_time(raw: &str) -> NaiveTime {

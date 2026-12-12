@@ -142,8 +142,8 @@ async fn test_import_legacy_bills_csv() {
         .unwrap();
     assert_eq!(count, 3);
 
-    // Verify Cash bill
-    let cash = sqlx::query("SELECT invoice_number, total_cents, payment_method, customer_name, biller_name, status FROM sales WHERE invoice_number = 'C01003247'")
+    // Verify Cash bill (MM/DD/YYYY: 1/2/2025 -> 2025-01-02)
+    let cash = sqlx::query("SELECT invoice_number, total_cents, payment_method, customer_name, biller_name, status, created_at FROM sales WHERE invoice_number = 'C01003247'")
         .fetch_one(&pool)
         .await
         .unwrap();
@@ -152,6 +152,7 @@ async fn test_import_legacy_bills_csv() {
     assert_eq!(cash.get::<String, _>("customer_name"), "Sindhu");
     assert_eq!(cash.get::<String, _>("biller_name"), "Legacy Import");
     assert_eq!(cash.get::<String, _>("status"), "LEGACY");
+    assert_eq!(cash.get::<String, _>("created_at"), "2025-01-02 10:38:00");
 
     // Verify Card bill
     let card = sqlx::query("SELECT invoice_number, total_cents, payment_method FROM sales WHERE invoice_number = 'K01000205'")
@@ -168,6 +169,54 @@ async fn test_import_legacy_bills_csv() {
         .unwrap();
     assert_eq!(gift.get::<String, _>("customer_name"), "Walk-in Customer");
     assert_eq!(gift.get::<String, _>("payment_method"), "Gift Card");
+}
+
+#[tokio::test]
+async fn test_import_legacy_bills_multi_year_collisions_and_mmddyyyy() {
+    let pool = setup_test_db().await;
+
+    let csv_2015 = "Serieswise Sales Report From 01/01/15 To 31/12/15,,,,,\n\
+                    Bill Date,Bill Number,Customer Code,Customer Name,Net amount,Bill Time\n\
+                    11/26/2015,C01000001,0,,230.00,8:55 PM\n\
+                    12/30/2015,K01000001,0,,234.00,7:32 PM\n\
+                    ,Grand Total,,,464.00,\n";
+
+    let csv_2016 = "Serieswise Sales Report From 01/01/16 To 31/12/16,,,,,\n\
+                    Bill Date,Bill Number,Customer Code,Customer Name,Net amount,Bill Time\n\
+                    1/4/2016,C01000001,0,,360.00,11:01 AM\n\
+                    1/15/2016,X01000001,0,,150.00,2:10 PM\n\
+                    ,Grand Total,,,510.00,\n";
+
+    let r1 = CsvImportService::import_bills(&pool, csv_2015, Some("2015.csv")).await.unwrap();
+    assert_eq!(r1.imported, 2);
+
+    let r2 = CsvImportService::import_bills(&pool, csv_2016, Some("2016 sales.csv")).await.unwrap();
+    assert_eq!(r2.imported, 2);
+
+    // Re-importing 2016 must be idempotent (still 4 total rows, no extra duplicates)
+    let r2_again = CsvImportService::import_bills(&pool, csv_2016, Some("2016 sales.csv")).await.unwrap();
+    assert_eq!(r2_again.imported, 2);
+
+    let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sales").fetch_one(&pool).await.unwrap();
+    assert_eq!(total, 4);
+
+    // 2015 C01000001 preserved as 2015-11-26
+    let b2015 = sqlx::query("SELECT total_cents, created_at, payment_method FROM sales WHERE invoice_number = 'C01000001'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(b2015.get::<i64, _>("total_cents"), 23000);
+    assert_eq!(b2015.get::<String, _>("created_at"), "2015-11-26 20:55:00");
+    assert_eq!(b2015.get::<String, _>("payment_method"), "Cash");
+
+    // 2016 C01000001 disambiguated as C01000001-2016 and parsed strictly as MM/DD/YYYY (2016-01-04, NOT April 1!)
+    let b2016 = sqlx::query("SELECT total_cents, created_at, payment_method FROM sales WHERE invoice_number = 'C01000001-2016'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(b2016.get::<i64, _>("total_cents"), 36000);
+    assert_eq!(b2016.get::<String, _>("created_at"), "2016-01-04 11:01:00");
+    assert_eq!(b2016.get::<String, _>("payment_method"), "Cash");
 }
 
 #[tokio::test]
