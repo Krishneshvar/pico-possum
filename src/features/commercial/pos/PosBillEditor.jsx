@@ -147,7 +147,34 @@ export default function PosBillEditor({
     return current + (stockAllowanceByProduct.get(productId) || 0);
   };
 
-  const filteredSearchProducts = products.slice(0, 8);
+  const filteredSearchProducts = useMemo(() => {
+    const q = (searchQuery || '').trim().toLowerCase();
+    if (!q) return products.slice(0, 12);
+
+    const compareSku = (a, b) => {
+      const skuA = (a.sku || '').trim();
+      const skuB = (b.sku || '').trim();
+      if (!skuA && !skuB) return (a.name || '').localeCompare(b.name || '');
+      if (!skuA) return 1;
+      if (!skuB) return -1;
+      return skuA.localeCompare(skuB, undefined, { numeric: true, sensitivity: 'base' });
+    };
+
+    const startsWithMatches = [];
+    const containsMatches = [];
+
+    for (const p of products) {
+      const nameLower = (p.name || '').trim().toLowerCase();
+      if (nameLower.startsWith(q)) {
+        startsWithMatches.push(p);
+      } else {
+        containsMatches.push(p);
+      }
+    }
+
+    startsWithMatches.sort(compareSku);
+    return [...startsWithMatches, ...containsMatches].slice(0, 12);
+  }, [products, searchQuery]);
 
   const handleRestrictedSearchQueryChange = (nextQuery) => {
     const trimmed = nextQuery.trim().toLowerCase();
